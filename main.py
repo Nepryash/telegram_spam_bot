@@ -3,7 +3,7 @@ import os
 import sys
 from dotenv import load_dotenv
 
-# Ensure UTF-8 output encoding for Windows
+# UTF-8 кодировка для консолей Windows
 if sys.platform == "win32":
     try:
         if hasattr(sys.stdout, "reconfigure"):
@@ -13,84 +13,62 @@ if sys.platform == "win32":
     except Exception:
         pass
 
-# Load environment variables
+# Загрузка переменных окружения
 load_dotenv()
 
-# Add root directory to sys.path
+# Добавление корневой директории в sys.path
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.fsm.storage.memory import MemoryStorage
 
-from core.bot import active_sessions, register_handlers
 from database.sqlite import (
-    init_db, save_active_sessions, load_active_sessions, load_messages, load_selected_groups, load_available_groups, load_settings
+    init_db, active_sessions, save_active_sessions, load_active_sessions,
+    load_messages, load_selected_groups, load_available_groups, load_settings
 )
-from utils.config import SESSION_DIR, DATABASE_PATH
+from core.bot import register_handlers
+from utils.config import SESSION_DIR, DATABASE_PATH, BOT_TOKEN
 from utils.logger import logger
 
 async def sync_sessions_with_db():
-    """Синхронизация .session файлов с базой."""
+    """Безопасная синхронизация .session файлов с базой данных."""
     try:
-        session_files = [f for f in os.listdir(SESSION_DIR) if f.endswith(".session")]
-        session_phones = [f.replace(".session", "") for f in session_files]
-        
-        db_phones = load_active_sessions()
+        if not os.path.exists(SESSION_DIR):
+            os.makedirs(SESSION_DIR, exist_ok=True)
+            return
 
-        # Добавляем только те .session файлы, которые есть в базе
-        for phone in session_phones:
-            if phone in db_phones:
-                if phone not in active_sessions:
-                    active_sessions.append(phone)
-                    logger.info(f"Added {phone} from session files to active sessions")
-            else:
-                # Удаляем .session файл, если его нет в базе
-                session_file = os.path.join(SESSION_DIR, f"{phone}.session")
-                try:
-                    os.remove(session_file)
-                    logger.info(f"Removed stale session file for {phone}")
-                except FileNotFoundError:
-                    logger.warning(f"Session file {session_file} not found during removal")
-        
-        if not save_active_sessions():
-            logger.error("Failed to save to SQLite database")
+        db_phones = load_active_sessions()
+        for phone in db_phones:
+            if phone not in active_sessions:
+                active_sessions.append(phone)
+
+        save_active_sessions()
     except Exception as e:
-        logger.error(f"Error in sync_sessions_with_db: {e}")
+        logger.error(f"Ошибка при синхронизации сессий: {e}")
 
 async def main():
-    load_dotenv()
-    BOT_TOKEN = os.getenv("BOT_TOKEN")
     if not BOT_TOKEN:
-        raise ValueError("BOT_TOKEN not found in .env file")
+        raise ValueError("BOT_TOKEN не найден в .env файле! Пожалуйста, добавьте BOT_TOKEN в .env")
 
-    # Создаём bot и dp
-    bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode="MarkdownV2"))
+    # Инициализация бота с безопасным парсингом HTML
+    bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
     storage = MemoryStorage()
     dp = Dispatcher(storage=storage)
 
-    # Регистрируем обработчики
+    # Регистрация обработчиков
     register_handlers(dp, bot)
-    logger.info("Bot token loaded successfully")
+    logger.info("Обработчики бота успешно зарегистрированы")
 
     # Инициализация базы данных
-    if not os.path.exists(DATABASE_PATH):
-        logger.info("Database not found, creating new one")
-        init_db()
-    else:
-        logger.info("Database exists, initializing")
-        init_db()
+    init_db()
 
-    # Загрузка данных
-    load_active_sessions()
-    # Удаляем дубликаты из active_sessions
-    active_sessions[:] = list(dict.fromkeys(active_sessions))
-
+    # Загрузка сессий и настроек
     await sync_sessions_with_db()
-
     load_settings()
-    for phone in active_sessions:
-        load_available_groups(phone)  # Добавляем загрузку доступных групп
+
+    for phone in list(active_sessions):
+        load_available_groups(phone)
         load_selected_groups(phone)
         load_messages(phone)
 
@@ -98,29 +76,30 @@ async def main():
     for directory in [SESSION_DIR, os.path.dirname(DATABASE_PATH)]:
         try:
             os.makedirs(directory, exist_ok=True)
-            os.chmod(directory, 0o755)
         except Exception as e:
-            logger.error(f"Failed to set permissions for {directory}: {e}")
+            logger.error(f"Ошибка создания директории {directory}: {e}")
 
     try:
-        # Проверка токена бота
         bot_info = await bot.get_me()
-        logger.info(f"Bot token validated: @{bot_info.username}")
-        logger.info("Bot initialized, starting polling")
-        await dp.start_polling(bot)
+        logger.info(f"Бот успешно авторизован: @{bot_info.username}")
+        logger.info("Запуск polling бота...")
+        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     except Exception as e:
-        logger.error(f"Bot error: {e}")
+        logger.error(f"Ошибка в работе бота: {e}")
         raise
     finally:
-        await bot.session.close()
-        logger.info("Bot session closed")
+        try:
+            await bot.session.close()
+        except Exception:
+            pass
+        logger.info("Сессия бота закрыта")
 
 if __name__ == "__main__":
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
-        logger.info("Bot stopped by user")
+        logger.info("Бот остановлен пользователем")
     except Exception as e:
-        logger.error(f"Main loop failed: {e}")
+        logger.error(f"Аварийная остановка бота: {e}")
     finally:
-        logger.info("Bot shutdown complete")
+        logger.info("Работа бота завершена")
